@@ -44,17 +44,31 @@ ZFJ_SERVER=192.168.1.10:9000 ZFJ_ID=host-alpha ./target/release/client
 ## 控制台命令
 
 ```
-nodes                                           列出节点
-exec [--timeout 60] [--shell] <node> <cmd...>   下发命令
-get <node> <remote_path> [local_name]           采集文件
-quit                                            退出
+nodes                                            列出节点
+exec [--timeout 60] [--no-shell] <node> <cmd...>  下发命令（默认走 shell，实时输出+退出码+耗时）
+shell <node>                                     在节点上打开持久交互 shell（cd/export 跨命令保留）
+sessions                                         列出活跃会话
+get <node> <remote_path> [local_name]            采集文件
+quit                                             退出
 ```
 
 示例：
 
 ```
 zfj> nodes
-zfj> exec --shell host-alpha echo hello
+zfj> exec host-alpha echo hello
+hello
+[exit 0] (0.00s)
+zfj> shell host-alpha
+host-alpha> cd /tmp
+host-alpha> pwd
+/tmp
+[exit 0] (0.00s)
+host-alpha> export X=hello
+host-alpha> echo $X
+hello
+[exit 0] (0.00s)
+host-alpha> exit
 zfj> get host-alpha /var/log/test.log test.log
 ```
 
