@@ -12,20 +12,68 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    name: Build (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            platform: linux-x86_64
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            platform: windows-x86_64
+  # Linux: build statically-linked musl binaries so they run on any glibc
+  # version (including old CentOS 7 hosts). Uses `cross` with a pinned image.
+  build-linux:
+    name: Build (linux-x86_64-musl, static)
+    runs-on: ubuntu-latest
+    env:
+      TARGET: x86_64-unknown-linux-musl
+      PLATFORM: linux-x86_64-musl
+      CROSS_IMAGE: ghcr.io/cross-rs/x86_64-unknown-linux-musl:0.2.5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
 
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cross
+        run: cargo install cross --locked --version 0.2.5
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: musl-static
+
+      - name: Build (release, static musl)
+        run: cross build --release --locked --target ${{ env.TARGET }}
+
+      - name: Package full bundle
+        run: |
+          mkdir -p dist/full
+          cp target/${{ env.TARGET }}/release/server dist/full/
+          cp target/${{ env.TARGET }}/release/client dist/full/
+          cp README.md dist/full/
+          tar -czf remote_controller-${{ env.PLATFORM }}.tar.gz -C dist/full .
+
+      - name: Package client only
+        run: |
+          mkdir -p dist/client
+          cp target/${{ env.TARGET }}/release/client dist/client/
+          cp README.md dist/client/
+          tar -czf remote_controller-client-${{ env.PLATFORM }}.tar.gz -C dist/client .
+
+      - name: Upload full bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: remote_controller-${{ env.PLATFORM }}
+          path: remote_controller-${{ env.PLATFORM }}.tar.gz
+          if-no-files-found: error
+
+      - name: Upload client only
+        uses: actions/upload-artifact@v4
+        with:
+          name: remote_controller-client-${{ env.PLATFORM }}
+          path: remote_controller-client-${{ env.PLATFORM }}.tar.gz
+          if-no-files-found: error
+
+  build-windows:
+    name: Build (windows-x86_64-msvc)
+    runs-on: windows-latest
+    env:
+      TARGET: x86_64-pc-windows-msvc
+      PLATFORM: windows-x86_64
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -33,73 +81,48 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ env.TARGET }}
 
-      - name: Cache cargo registry and build artifacts
+      - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          key: msvc
 
       - name: Build (release)
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ env.TARGET }}
 
-      # ---- Full package: server + client ----------------------------------
-      - name: Package full bundle (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          mkdir -p dist/full
-          cp target/${{ matrix.target }}/release/server dist/full/
-          cp target/${{ matrix.target }}/release/client dist/full/
-          cp README.md dist/full/
-          tar -czf remote_controller-${{ matrix.platform }}.tar.gz -C dist/full .
-
-      - name: Package full bundle (Windows)
-        if: runner.os == 'Windows'
+      - name: Package full bundle
         run: |
           New-Item -ItemType Directory -Force -Path dist/full | Out-Null
-          Copy-Item target/${{ matrix.target }}/release/server.exe dist/full/
-          Copy-Item target/${{ matrix.target }}/release/client.exe dist/full/
+          Copy-Item target/${{ env.TARGET }}/release/server.exe dist/full/
+          Copy-Item target/${{ env.TARGET }}/release/client.exe dist/full/
           Copy-Item README.md dist/full/
-          Compress-Archive -Path dist/full/* -DestinationPath remote_controller-${{ matrix.platform }}.zip
+          Compress-Archive -Path dist/full/* -DestinationPath remote_controller-${{ env.PLATFORM }}.zip
 
-      # ---- Client-only package: for deploying to test hosts ---------------
-      - name: Package client only (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          mkdir -p dist/client
-          cp target/${{ matrix.target }}/release/client dist/client/
-          cp README.md dist/client/
-          tar -czf remote_controller-client-${{ matrix.platform }}.tar.gz -C dist/client .
-
-      - name: Package client only (Windows)
-        if: runner.os == 'Windows'
+      - name: Package client only
         run: |
           New-Item -ItemType Directory -Force -Path dist/client | Out-Null
-          Copy-Item target/${{ matrix.target }}/release/client.exe dist/client/
+          Copy-Item target/${{ env.TARGET }}/release/client.exe dist/client/
           Copy-Item README.md dist/client/
-          Compress-Archive -Path dist/client/* -DestinationPath remote_controller-client-${{ matrix.platform }}.zip
+          Compress-Archive -Path dist/client/* -DestinationPath remote_controller-client-${{ env.PLATFORM }}.zip
 
       - name: Upload full bundle
         uses: actions/upload-artifact@v4
         with:
-          name: remote_controller-${{ matrix.platform }}
-          path: |
-            remote_controller-${{ matrix.platform }}.tar.gz
-            remote_controller-${{ matrix.platform }}.zip
+          name: remote_controller-${{ env.PLATFORM }}
+          path: remote_controller-${{ env.PLATFORM }}.zip
           if-no-files-found: error
 
       - name: Upload client only
         uses: actions/upload-artifact@v4
         with:
-          name: remote_controller-client-${{ matrix.platform }}
-          path: |
-            remote_controller-client-${{ matrix.platform }}.tar.gz
-            remote_controller-client-${{ matrix.platform }}.zip
+          name: remote_controller-client-${{ env.PLATFORM }}
+          path: remote_controller-client-${{ env.PLATFORM }}.zip
           if-no-files-found: error
 
   release:
     name: Publish Release
-    needs: build
+    needs: [build-linux, build-windows]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
