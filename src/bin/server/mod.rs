@@ -44,6 +44,7 @@ async fn main() {
     let meta: SharedMeta = Arc::new(Mutex::new(HashMap::new()));
     let pending: PendingTasks = Arc::new(Mutex::new(HashMap::new()));
     let next_task = Arc::new(AtomicU64::new(1));
+    let next_session = Arc::new(AtomicU64::new(1));
 
     println!("Listening on {addr}  (downloads -> {})", download_dir.display());
 
@@ -85,6 +86,7 @@ async fn main() {
         meta,
         pending,
         next_task,
+        next_session,
         download_dir,
     }
     .run()

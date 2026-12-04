@@ -7,19 +7,20 @@ use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use sha2::{Digest, Sha256};
-use tokio::io::{self, AsyncBufReadExt, BufReader};
+use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use zfj::Message;
 
-use crate::node::{PendingTasks, SharedMeta, SharedNodes};
+use crate::node::{last_seen_string, PendingTasks, SharedMeta, SharedNodes};
 
 pub struct Console {
     pub nodes: SharedNodes,
     pub meta: SharedMeta,
     pub pending: PendingTasks,
     pub next_task: Arc<AtomicU64>,
+    pub next_session: Arc<AtomicU64>,
     pub download_dir: PathBuf,
 }
 
@@ -57,6 +58,8 @@ impl Console {
             "help" => print_help(),
             "nodes" => self.list_nodes().await,
             "exec" => self.exec(parts).await,
+            "shell" => self.open_session(parts).await,
+            "sessions" => self.list_sessions().await,
             "get" => self.get_file(parts).await,
             "quit" | "exit" => std::process::exit(0),
             _ => println!("unknown command: {cmd} (try 'help')"),
@@ -74,14 +77,14 @@ impl Console {
         for n in meta.values() {
             println!("{:<24} {:<20} {:<12} {:<8} {:<24} {}",
                      trunc(&n.id, 24), trunc(&n.hostname, 20), trunc(&n.username, 12),
-                     trunc(&n.os, 8), trunc(&n.addr, 24), n.last_seen);
+                     trunc(&n.os, 8), trunc(&n.addr, 24), last_seen_string(n.last_seen));
         }
     }
 
     async fn exec(&self, args: Vec<String>) {
-        // exec [--timeout SECS] [--shell] <node> <command...>
+        // exec [--timeout SECS] [--no-shell] <node> <command...>
         let mut timeout_secs = 60u64;
-        let mut shell = false;
+        let mut shell = true; // default to shell so pipes/redirections work
         let mut i = 0;
         while i < args.len() {
             match args[i].as_str() {
@@ -97,12 +100,13 @@ impl Console {
                     i += 2;
                 }
                 "--shell" => { shell = true; i += 1; }
+                "--no-shell" => { shell = false; i += 1; }
                 _ => break,
             }
         }
         let rest = &args[i..];
         if rest.len() < 2 {
-            println!("usage: exec [--timeout SECS] [--shell] <node> <command...>");
+            println!("usage: exec [--timeout SECS] [--no-shell] <node> <command...>");
             return;
         }
         let node = &rest[0];
@@ -124,19 +128,20 @@ impl Console {
             return;
         }
 
-        eprintln!("[task {task_id}] exec on '{node}'");
         let dur = Duration::from_secs(timeout_secs);
         let collect = async {
             while let Some(msg) = res_rx.recv().await {
                 match msg {
                     Message::ExecOutput { chunk, eof, .. } => {
                         print!("{chunk}");
-                        use tokio::io::AsyncWriteExt;
                         let _ = tokio::io::stdout().flush().await;
                         if eof { break; }
                     }
+                    Message::ExecDone { exit_code, duration_ms, .. } => {
+                        println!("\n[exit {exit_code}] ({:.2}s)", duration_ms as f64 / 1000.0);
+                    }
                     Message::Error { message, .. } => {
-                        eprintln!("[task {task_id}] error: {message}");
+                        eprintln!("\n[task {task_id}] error: {message}");
                         break;
                     }
                     _ => {}
@@ -145,10 +150,119 @@ impl Console {
         };
 
         match timeout(dur, collect).await {
-            Ok(()) => println!(),
+            Ok(()) => {}
             Err(_) => println!("\n[task {task_id}] timed out after {timeout_secs}s"),
         }
         self.pending.lock().await.remove(&task_id);
+    }
+
+    async fn list_sessions(&self) {
+        let pending = self.pending.lock().await;
+        let sessions: Vec<u64> = pending.keys()
+            .copied()
+            .filter(|k| *k >= u64::MAX / 2)
+            .collect();
+        if sessions.is_empty() {
+            println!("No active sessions.");
+            return;
+        }
+        println!("Active sessions:");
+        for sid in sessions {
+            println!("  session {sid}");
+        }
+    }
+
+    async fn open_session(&self, args: Vec<String>) {
+        if args.len() != 1 {
+            println!("usage: shell <node>");
+            return;
+        }
+        let node = &args[0];
+        let Some(tx) = self.nodes.lock().await.get(node).map(|n| n.tx.clone()) else {
+            println!("node '{node}' not connected (see 'nodes')");
+            return;
+        };
+
+        let sid = u64::MAX / 2 + self.next_session.fetch_add(1, Ordering::Relaxed);
+        let (res_tx, mut res_rx) = mpsc::channel::<Message>(64);
+        self.pending.lock().await.insert(sid, res_tx.clone());
+        drop(res_tx);
+
+        if tx.send(Message::SessionOpen { session_id: sid }).await.is_err() {
+            println!("failed to open session on node");
+            self.pending.lock().await.remove(&sid);
+            return;
+        }
+
+        let opened = timeout(Duration::from_secs(10), async {
+            while let Some(msg) = res_rx.recv().await {
+                if let Message::SessionOpened { .. } = msg { return true; }
+            }
+            false
+        }).await;
+        match opened {
+            Ok(true) => println!("session {sid} on '{node}' ready. Type 'exit' to close."),
+            _ => {
+                eprintln!("failed to start session (timeout or closed)");
+                self.pending.lock().await.remove(&sid);
+                return;
+            }
+        }
+
+        let stdin = BufReader::new(io::stdin());
+        let mut lines = stdin.lines();
+        loop {
+            print!("{node}> ");
+            let _ = tokio::io::stdout().flush().await;
+            let line = match lines.next_line().await {
+                Ok(Some(l)) => l,
+                Ok(None) => break,
+                Err(e) => { eprintln!("read line: {e}"); break; }
+            };
+            let trimmed = line.trim();
+            if trimmed == "exit" || trimmed == "quit" {
+                break;
+            }
+            if trimmed.is_empty() { continue; }
+            if trimmed == "help" {
+                println!("session commands: <any shell command>, help, exit/quit");
+                continue;
+            }
+
+            if tx.send(Message::SessionInput { session_id: sid, input: line.clone() }).await.is_err() {
+                eprintln!("session connection lost");
+                break;
+            }
+
+            let done = timeout(Duration::from_secs(300), async {
+                while let Some(msg) = res_rx.recv().await {
+                    match msg {
+                        Message::SessionOutput { chunk, .. } => {
+                            print!("{chunk}\n");
+                            let _ = tokio::io::stdout().flush().await;
+                        }
+                        Message::SessionInfo { exit_code, duration_ms, .. } => {
+                            println!("[exit {exit_code}] ({:.2}s)", duration_ms as f64 / 1000.0);
+                            return true;
+                        }
+                        Message::SessionClosed { .. } => return false,
+                        Message::Error { message, .. } => { eprintln!("error: {message}"); return false; }
+                        _ => {}
+                    }
+                }
+                false
+            }).await;
+
+            match done {
+                Ok(false) => { eprintln!("session closed"); break; }
+                Err(_) => { eprintln!("command timed out"); break; }
+                Ok(true) => {}
+            }
+        }
+
+        let _ = tx.send(Message::SessionClose { session_id: sid }).await;
+        self.pending.lock().await.remove(&sid);
+        println!("session {sid} closed.");
     }
 
     async fn get_file(&self, args: Vec<String>) {
@@ -258,8 +372,10 @@ fn print_help() {
     println!(
         "Commands:\n\
          \x20 nodes                              List connected clients\n\
-         \x20 exec [--timeout S] [--shell] <node> <cmd...>\n\
-         \x20                                    Run a command on a node\n\
+         \x20 exec [--timeout S] [--no-shell] <node> <cmd...>\n\
+         \x20                                    Run a command (streams output + exit code)\n\
+         \x20 shell <node>                       Open persistent interactive shell on a node\n\
+         \x20 sessions                           List active sessions\n\
          \x20 get <node> <remote_path> [local]   Pull a file from a node\n\
          \x20 quit                               Exit the server"
     );
