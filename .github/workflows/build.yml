@@ -86,10 +86,14 @@ jobs:
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: msvc
+          key: msvc-crt-static
 
-      - name: Build (release)
+      - name: Build (release, static CRT)
         run: cargo build --release --locked --target ${{ env.TARGET }}
+        env:
+          # Statically link the C runtime so the .exe does not require
+          # vcruntime140.dll / the VC++ redistributable on target machines.
+          RUSTFLAGS: "-C target-feature=+crt-static"
 
       - name: Package full bundle
         run: |
