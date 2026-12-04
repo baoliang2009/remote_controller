@@ -21,10 +21,10 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            archive: remote_controller-linux-x86_64.tar.gz
+            platform: linux-x86_64
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            archive: remote_controller-windows-x86_64.zip
+            platform: windows-x86_64
 
     steps:
       - name: Checkout
@@ -43,29 +43,58 @@ jobs:
       - name: Build (release)
         run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Package (Linux, tar.gz)
+      # ---- Full package: server + client ----------------------------------
+      - name: Package full bundle (Linux)
         if: runner.os == 'Linux'
         run: |
-          mkdir -p dist
-          cp target/${{ matrix.target }}/release/server dist/
-          cp target/${{ matrix.target }}/release/client dist/
-          cp README.md dist/
-          tar -czf ${{ matrix.archive }} -C dist .
+          mkdir -p dist/full
+          cp target/${{ matrix.target }}/release/server dist/full/
+          cp target/${{ matrix.target }}/release/client dist/full/
+          cp README.md dist/full/
+          tar -czf remote_controller-${{ matrix.platform }}.tar.gz -C dist/full .
 
-      - name: Package (Windows, zip)
+      - name: Package full bundle (Windows)
         if: runner.os == 'Windows'
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target/${{ matrix.target }}/release/server.exe dist/
-          Copy-Item target/${{ matrix.target }}/release/client.exe dist/
-          Copy-Item README.md dist/
-          Compress-Archive -Path dist/* -DestinationPath ${{ matrix.archive }}
+          New-Item -ItemType Directory -Force -Path dist/full | Out-Null
+          Copy-Item target/${{ matrix.target }}/release/server.exe dist/full/
+          Copy-Item target/${{ matrix.target }}/release/client.exe dist/full/
+          Copy-Item README.md dist/full/
+          Compress-Archive -Path dist/full/* -DestinationPath remote_controller-${{ matrix.platform }}.zip
 
-      - name: Upload artifact
+      # ---- Client-only package: for deploying to test hosts ---------------
+      - name: Package client only (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p dist/client
+          cp target/${{ matrix.target }}/release/client dist/client/
+          cp README.md dist/client/
+          tar -czf remote_controller-client-${{ matrix.platform }}.tar.gz -C dist/client .
+
+      - name: Package client only (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/client | Out-Null
+          Copy-Item target/${{ matrix.target }}/release/client.exe dist/client/
+          Copy-Item README.md dist/client/
+          Compress-Archive -Path dist/client/* -DestinationPath remote_controller-client-${{ matrix.platform }}.zip
+
+      - name: Upload full bundle
         uses: actions/upload-artifact@v4
         with:
-          name: remote_controller-${{ matrix.target }}
-          path: ${{ matrix.archive }}
+          name: remote_controller-${{ matrix.platform }}
+          path: |
+            remote_controller-${{ matrix.platform }}.tar.gz
+            remote_controller-${{ matrix.platform }}.zip
+          if-no-files-found: error
+
+      - name: Upload client only
+        uses: actions/upload-artifact@v4
+        with:
+          name: remote_controller-client-${{ matrix.platform }}
+          path: |
+            remote_controller-client-${{ matrix.platform }}.tar.gz
+            remote_controller-client-${{ matrix.platform }}.zip
           if-no-files-found: error
 
   release:
