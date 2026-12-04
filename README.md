@@ -1,0 +1,67 @@
+# remote_controller
+
+一个基于 Rust / Tokio 的轻量远程测试工具：客户端主动反连服务端，服务端可下发命令执行、采集客户端文件到本地，并监控多个测试主机。
+
+## 功能
+
+- 客户端主动反连（穿透 NAT/防火墙），断线自动重连
+- 服务端维护在线节点列表，心跳监控（Ping/Pong）
+- 下发命令到指定节点执行，实时流式回传 stdout/stderr
+- 从指定节点采集文件到本地，分块传输 + SHA-256 校验
+- 多节点并发，按注册 ID 区分
+
+## 编译
+
+```bash
+cargo build --release
+```
+
+二进制：
+- `target/release/server` — 服务端
+- `target/release/client` — 客户端
+
+## 运行
+
+服务端：
+
+```bash
+./target/release/server
+# 环境变量：
+#   ZFJ_LISTEN=0.0.0.0:9000        监听地址
+#   ZFJ_DOWNLOAD_DIR=./downloads   文件保存目录
+```
+
+客户端（每台测试主机运行）：
+
+```bash
+ZFJ_SERVER=192.168.1.10:9000 ZFJ_ID=host-alpha ./target/release/client
+# 环境变量：
+#   ZFJ_SERVER=127.0.0.1:9000      服务端地址
+#   ZFJ_ID=<主机名>                节点标识
+#   ZFJ_RECONNECT_MS=3000          重连间隔
+```
+
+## 控制台命令
+
+```
+nodes                                           列出节点
+exec [--timeout 60] [--shell] <node> <cmd...>   下发命令
+get <node> <remote_path> [local_name]           采集文件
+quit                                            退出
+```
+
+示例：
+
+```
+zfj> nodes
+zfj> exec --shell host-alpha echo hello
+zfj> get host-alpha /var/log/test.log test.log
+```
+
+## 线协议
+
+每帧为 4 字节大端长度前缀 + JSON 载荷，文件以 base64 分块传输（上限 16 MiB/帧）。
+
+## 安全提示
+
+本工具面向内网测试环境，未内置认证与加密。在不可信网络中使用时，请叠加 TLS 或令牌认证。
