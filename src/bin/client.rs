@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -75,6 +75,11 @@ async fn connect_once(cfg: &Config) -> Result<(), String> {
     // never have concurrent writers racing on the same socket.
     let (tx, mut rx) = mpsc::channel::<Message>(64);
 
+    // session_id -> (input sender, close sender)
+    let mut sessions: std::collections::HashMap<u64, (mpsc::Sender<String>, mpsc::Sender<()>)> =
+        std::collections::HashMap::new();
+    let session_tx = tx.clone();
+
     loop {
         tokio::select! {
             incoming = read_message(&mut stream) => {
@@ -92,6 +97,23 @@ async fn connect_once(cfg: &Config) -> Result<(), String> {
                         let tx = tx.clone();
                         tokio::spawn(send_file(task_id, path, tx));
                     }
+                    Message::SessionOpen { session_id } => {
+                        let (input_tx, input_rx) = mpsc::channel::<String>(64);
+                        let (close_tx, close_rx) = mpsc::channel::<()>(1);
+                        sessions.insert(session_id, (input_tx, close_tx));
+                        let stx = session_tx.clone();
+                        tokio::spawn(run_session(session_id, input_rx, close_rx, stx));
+                    }
+                    Message::SessionInput { session_id, input } => {
+                        if let Some((itx, _)) = sessions.get(&session_id) {
+                            let _ = itx.send(input).await;
+                        }
+                    }
+                    Message::SessionClose { session_id } => {
+                        if let Some((_, ct)) = sessions.remove(&session_id) {
+                            let _ = ct.send(()).await;
+                        }
+                    }
                     _ => { /* ignore messages not meant for the client */ }
                 }
             }
@@ -106,44 +128,201 @@ async fn connect_once(cfg: &Config) -> Result<(), String> {
 }
 
 async fn run_exec(task_id: u64, shell: bool, argv: Vec<String>, tx: mpsc::Sender<Message>) {
-    let result = if shell {
-        let cmd = argv.join(" ");
+    use std::time::Instant;
+    let started = Instant::now();
+
+    let mut cmd = if shell {
+        let joined = argv.join(" ");
         if cfg!(windows) {
-            Command::new("cmd").arg("/C").arg(cmd).output().await
+            let mut c = Command::new("cmd");
+            c.arg("/C").arg(joined);
+            c
         } else {
-            Command::new("sh").arg("-c").arg(cmd).output().await
+            let mut c = Command::new("sh");
+            c.arg("-c").arg(joined);
+            c
         }
     } else if argv.is_empty() {
-        Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty argv"))
+        let _ = tx.send(Message::Error {
+            task_id,
+            message: "empty argv".to_string(),
+        }).await;
+        return;
     } else {
-        Command::new(&argv[0]).args(&argv[1..]).output().await
+        let mut c = Command::new(&argv[0]);
+        c.args(&argv[1..]);
+        c
     };
 
-    match result {
-        Ok(out) => {
-            let mut combined = out.stdout;
-            combined.extend_from_slice(&out.stderr);
-            // Bound each frame so we never exceed the protocol frame limit.
-            let chunk_size = MAX_FRAME_SIZE / 2;
-            for part in combined.chunks(chunk_size) {
-                let text = String::from_utf8_lossy(part).to_string();
-                if tx.send(Message::ExecOutput {
-                    task_id,
-                    chunk: text,
-                    eof: false,
-                }).await.is_err() {
-                    return;
-                }
-            }
-            let _ = tx.send(Message::ExecOutput { task_id, chunk: String::new(), eof: true }).await;
-        }
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
         Err(e) => {
             let _ = tx.send(Message::Error {
                 task_id,
                 message: format!("exec failed: {e}"),
             }).await;
+            return;
+        }
+    };
+
+    // Drain stdout then stderr into one buffer. True interleaving would need a
+    // shared pipe; acceptable for this iteration.
+    let mut combined = Vec::new();
+    if let Some(mut out) = child.stdout.take() {
+        let mut buf = vec![0u8; 8192];
+        loop {
+            match out.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => combined.extend_from_slice(&buf[..n]),
+                Err(e) => {
+                    let _ = tx.send(Message::Error {
+                        task_id,
+                        message: format!("read stdout: {e}"),
+                    }).await;
+                    break;
+                }
+            }
         }
     }
+    if let Some(mut err) = child.stderr.take() {
+        let mut buf = vec![0u8; 8192];
+        loop {
+            match err.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => combined.extend_from_slice(&buf[..n]),
+                Err(e) => {
+                    let _ = tx.send(Message::Error {
+                        task_id,
+                        message: format!("read stderr: {e}"),
+                    }).await;
+                    break;
+                }
+            }
+        }
+    }
+
+    let exit_code = child.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1);
+    let duration_ms = started.elapsed().as_millis() as u64;
+
+    let chunk_size = MAX_FRAME_SIZE / 2;
+    if combined.is_empty() {
+        let _ = tx.send(Message::ExecOutput {
+            task_id, chunk: String::new(), eof: false,
+        }).await;
+    } else {
+        for part in combined.chunks(chunk_size) {
+            let text = String::from_utf8_lossy(part).to_string();
+            if tx.send(Message::ExecOutput { task_id, chunk: text, eof: false }).await.is_err() {
+                return;
+            }
+        }
+    }
+    let _ = tx.send(Message::ExecDone { task_id, exit_code, duration_ms }).await;
+    let _ = tx.send(Message::ExecOutput { task_id, chunk: String::new(), eof: true }).await;
+}
+
+fn random_marker(session_id: u64) -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    format!("__ZFJ_{}_{}_DONE", session_id, nanos)
+}
+
+async fn run_session(
+    session_id: u64,
+    mut input_rx: mpsc::Receiver<String>,
+    mut close_rx: mpsc::Receiver<()>,
+    tx: mpsc::Sender<Message>,
+) {
+    use std::time::Instant;
+
+    let mut cmd = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        c
+    } else {
+        let mut c = Command::new("sh");
+        c.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        c
+    };
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = tx.send(Message::Error { task_id: 0, message: format!("session spawn: {e}") }).await;
+            let _ = tx.send(Message::SessionClosed { session_id }).await;
+            return;
+        }
+    };
+
+    let mut shell_in = child.stdin.take().expect("stdin piped");
+    let out = child.stdout.take().expect("stdout piped");
+    let err = child.stderr.take().expect("stderr piped");
+
+    let (line_tx, mut line_rx) = mpsc::channel::<String>(256);
+    let lt = line_tx.clone();
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(out).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if lt.send(line).await.is_err() { break; }
+        }
+    });
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(err).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line_tx.send(line).await.is_err() { break; }
+        }
+    });
+
+    let _ = tx.send(Message::SessionOpened { session_id }).await;
+
+    let mut current_marker: Option<String> = None;
+    let mut current_start: Option<Instant> = None;
+
+    loop {
+        tokio::select! {
+            line = line_rx.recv() => {
+                let Some(line) = line else { break };
+                if let Some(marker) = current_marker.clone() {
+                    let prefix = format!("{marker}:");
+                    if line.starts_with(&prefix) {
+                        let code: i32 = line[prefix.len()..].trim().parse().unwrap_or(-1);
+                        let ms = current_start.map(|s| s.elapsed().as_millis() as u64).unwrap_or(0);
+                        let _ = tx.send(Message::SessionInfo { session_id, exit_code: code, duration_ms: ms }).await;
+                        current_marker = None;
+                        current_start = None;
+                        continue;
+                    }
+                }
+                let _ = tx.send(Message::SessionOutput { session_id, chunk: line, eof: false }).await;
+            }
+            input = input_rx.recv() => {
+                let Some(input) = input else { break };
+                let marker = random_marker(session_id);
+                current_marker = Some(marker.clone());
+                current_start = Some(Instant::now());
+                if cfg!(windows) {
+                    let script = format!("{input}\r\necho {marker}:%errorlevel%\r\n");
+                    if shell_in.write_all(script.as_bytes()).await.is_err() { break; }
+                } else {
+                    let script = format!("{input}\nprintf '{marker}:%s\n' \"$?\"\n");
+                    if shell_in.write_all(script.as_bytes()).await.is_err() { break; }
+                }
+                let _ = shell_in.flush().await;
+            }
+            _ = close_rx.recv() => { break; }
+        }
+    }
+
+    drop(shell_in);
+    let _ = child.wait().await;
+    let _ = tx.send(Message::SessionClosed { session_id }).await;
 }
 
 async fn send_file(task_id: u64, path: String, tx: mpsc::Sender<Message>) {

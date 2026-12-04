@@ -44,6 +44,20 @@ pub fn unix_secs() -> u64 {
         .as_secs()
 }
 
+/// Format a unix timestamp as a best-effort relative time ("Ns ago" ... "Nd ago").
+pub fn last_seen_string(secs: u64) -> String {
+    let delta = unix_secs().saturating_sub(secs);
+    if delta < 60 {
+        format!("{delta}s ago")
+    } else if delta < 3600 {
+        format!("{}m ago", delta / 60)
+    } else if delta < 86400 {
+        format!("{}h ago", delta / 3600)
+    } else {
+        format!("{}d ago", delta / 86400)
+    }
+}
+
 /// Metadata collected at registration, kept in the shared registry for `nodes`.
 pub type SharedMeta = Arc<Mutex<HashMap<String, NodeInfo>>>;
 

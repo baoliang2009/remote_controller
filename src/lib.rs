@@ -40,6 +40,32 @@ pub enum Message {
         task_id: u64,
         message: String,
     },
+    /// A one-shot exec finished. Sent after the final `ExecOutput` eof frame.
+    ExecDone {
+        task_id: u64,
+        exit_code: i32,
+        duration_ms: u64,
+    },
+    /// A persistent session shell is up and ready for input.
+    SessionOpened {
+        session_id: u64,
+    },
+    /// A chunk of output from a persistent session.
+    SessionOutput {
+        session_id: u64,
+        chunk: String,
+        eof: bool,
+    },
+    /// A single command in a session finished, with its exit code and duration.
+    SessionInfo {
+        session_id: u64,
+        exit_code: i32,
+        duration_ms: u64,
+    },
+    /// The session shell process has exited.
+    SessionClosed {
+        session_id: u64,
+    },
 
     // ---- server -> client -------------------------------------------------
     Ping,
@@ -54,6 +80,19 @@ pub enum Message {
     GetFile {
         task_id: u64,
         path: String,
+    },
+    /// Open a persistent shell session on the client.
+    SessionOpen {
+        session_id: u64,
+    },
+    /// Feed one command line into a session.
+    SessionInput {
+        session_id: u64,
+        input: String,
+    },
+    /// Close a session (kills the shell).
+    SessionClose {
+        session_id: u64,
     },
 }
 
