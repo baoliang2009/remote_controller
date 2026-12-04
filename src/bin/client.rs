@@ -168,58 +168,64 @@ async fn run_exec(task_id: u64, shell: bool, argv: Vec<String>, tx: mpsc::Sender
         }
     };
 
-    // Drain stdout then stderr into one buffer. True interleaving would need a
-    // shared pipe; acceptable for this iteration.
-    let mut combined = Vec::new();
-    if let Some(mut out) = child.stdout.take() {
-        let mut buf = vec![0u8; 8192];
-        loop {
-            match out.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => combined.extend_from_slice(&buf[..n]),
-                Err(e) => {
-                    let _ = tx.send(Message::Error {
-                        task_id,
-                        message: format!("read stdout: {e}"),
-                    }).await;
-                    break;
-                }
-            }
-        }
-    }
-    if let Some(mut err) = child.stderr.take() {
-        let mut buf = vec![0u8; 8192];
-        loop {
-            match err.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => combined.extend_from_slice(&buf[..n]),
-                Err(e) => {
-                    let _ = tx.send(Message::Error {
-                        task_id,
-                        message: format!("read stderr: {e}"),
-                    }).await;
-                    break;
-                }
-            }
-        }
-    }
+    // Stream stdout and stderr concurrently: send each chunk the moment it is
+    // read, so the operator sees output while the command is still running.
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let tx_out = tx.clone();
+    let tx_err = tx.clone();
 
+    let reader_out = tokio::spawn(async move {
+        if let Some(mut out) = stdout.take() {
+            let mut buf = vec![0u8; 8192];
+            loop {
+                match out.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                        if tx_out.send(Message::ExecOutput {
+                            task_id, chunk: text, eof: false,
+                        }).await.is_err() { break; }
+                    }
+                    Err(e) => {
+                        let _ = tx_out.send(Message::Error {
+                            task_id, message: format!("read stdout: {e}"),
+                        }).await;
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let reader_err = tokio::spawn(async move {
+        if let Some(mut err) = stderr.take() {
+            let mut buf = vec![0u8; 8192];
+            loop {
+                match err.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                        if tx_err.send(Message::ExecOutput {
+                            task_id, chunk: text, eof: false,
+                        }).await.is_err() { break; }
+                    }
+                    Err(e) => {
+                        let _ = tx_err.send(Message::Error {
+                            task_id, message: format!("read stderr: {e}"),
+                        }).await;
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let _ = reader_out.await;
+    let _ = reader_err.await;
     let exit_code = child.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1);
     let duration_ms = started.elapsed().as_millis() as u64;
 
-    let chunk_size = MAX_FRAME_SIZE / 2;
-    if combined.is_empty() {
-        let _ = tx.send(Message::ExecOutput {
-            task_id, chunk: String::new(), eof: false,
-        }).await;
-    } else {
-        for part in combined.chunks(chunk_size) {
-            let text = String::from_utf8_lossy(part).to_string();
-            if tx.send(Message::ExecOutput { task_id, chunk: text, eof: false }).await.is_err() {
-                return;
-            }
-        }
-    }
     let _ = tx.send(Message::ExecDone { task_id, exit_code, duration_ms }).await;
     let _ = tx.send(Message::ExecOutput { task_id, chunk: String::new(), eof: true }).await;
 }
