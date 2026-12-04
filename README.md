@@ -48,7 +48,7 @@ nodes                                            列出节点
 exec [--timeout 60] [--no-shell] <node> <cmd...>  下发命令（默认走 shell，实时输出+退出码+耗时）
 shell <node>                                     在节点上打开持久交互 shell（cd/export 跨命令保留）
 sessions                                         列出活跃会话
-get <node> <remote_path> [local_name]            采集文件
+get <node> <remote_path> [local_name]            采集文件（自动识别文件/文件夹，保留目录结构）
 quit                                             退出
 ```
 
@@ -70,6 +70,9 @@ hello
 [exit 0] (0.00s)
 host-alpha> exit
 zfj> get host-alpha /var/log/test.log test.log
+# 采集文件夹（自动识别，保留目录结构，跳过符号链接）
+zfj> get host-alpha /var/log/mytests collected
+[task N] directory saved to ./downloads/collected (12 files, 20480 bytes; server reported 12 files, 20480 bytes)
 ```
 
 ## 线协议

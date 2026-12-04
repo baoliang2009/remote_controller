@@ -152,14 +152,24 @@ async fn dispatch(
                 let _ = tx.send(Message::ExecOutput { task_id, chunk, eof }).await;
             }
         }
-        Message::Chunk { task_id, index, data } => {
+        Message::Chunk { task_id, index, data, rel_path } => {
             if let Some(tx) = pending.lock().await.get(&task_id) {
-                let _ = tx.send(Message::Chunk { task_id, index, data }).await;
+                let _ = tx.send(Message::Chunk { task_id, index, data, rel_path }).await;
             }
         }
-        Message::FileDone { task_id, sha256, size } => {
+        Message::FileDone { task_id, sha256, size, rel_path } => {
             if let Some(tx) = pending.lock().await.get(&task_id) {
-                let _ = tx.send(Message::FileDone { task_id, sha256, size }).await;
+                let _ = tx.send(Message::FileDone { task_id, sha256, size, rel_path }).await;
+            }
+        }
+        Message::DirStarted { task_id } => {
+            if let Some(tx) = pending.lock().await.get(&task_id) {
+                let _ = tx.send(Message::DirStarted { task_id }).await;
+            }
+        }
+        Message::DirDone { task_id, file_count, total_size } => {
+            if let Some(tx) = pending.lock().await.get(&task_id) {
+                let _ = tx.send(Message::DirDone { task_id, file_count, total_size }).await;
             }
         }
         Message::Error { task_id, message } => {

@@ -298,74 +298,164 @@ impl Console {
 
         eprintln!("[task {task_id}] get {remote} from '{node}'");
 
-        let dest = self.download_dir.join(&local_name);
-        let tmp = self.download_dir.join(format!(".{local_name}.{task_id}.part"));
+        let root = self.download_dir.join(&local_name);
         let dur = Duration::from_secs(300);
 
         let result = timeout(dur, async {
-            let mut hasher = Sha256::new();
-            let mut size = 0u64;
-            let mut file = match tokio::fs::File::create(&tmp).await {
-                Ok(f) => f,
-                Err(e) => return Err(format!("create {}: {e}", tmp.display())),
-            };
             use tokio::io::AsyncWriteExt as _;
+
+            // Collection state for the (possibly multiple) files in this task.
+            struct CurFile {
+                rel: String,
+                dest: std::path::PathBuf,
+                tmp: std::path::PathBuf,
+                file: tokio::fs::File,
+                hasher: sha2::Sha256,
+                size: u64,
+            }
+            let mut cur: Option<CurFile> = None;
+            let mut is_dir = false;
+            let mut file_count = 0u64;
+            let mut total_size = 0u64;
 
             while let Some(msg) = res_rx.recv().await {
                 match msg {
-                    Message::Chunk { data, .. } => {
+                    Message::DirStarted { .. } => {
+                        is_dir = true;
+                        if let Err(e) = tokio::fs::create_dir_all(&root).await {
+                            return Err(format!("create {}: {e}", root.display()));
+                        }
+                    }
+                    Message::Chunk { data, rel_path, .. } => {
                         let bytes = match BASE64.decode(&data) {
                             Ok(b) => b,
                             Err(e) => return Err(format!("bad base64 chunk: {e}")),
                         };
-                        hasher.update(&bytes);
-                        size += bytes.len() as u64;
-                        if let Err(e) = file.write_all(&bytes).await {
+                        // Start a new file whenever the relative path changes.
+                        if cur.as_ref().map(|c| c.rel.as_str()) != Some(rel_path.as_str()) {
+                            if let Some(mut c) = cur.take() {
+                                let _ = c.file.flush().await;
+                            }
+                            // An empty rel_path means a single-file transfer:
+                            // write directly to root. Otherwise validate and join.
+                            let dest = if rel_path.is_empty() {
+                                root.clone()
+                            } else {
+                                match safe_join(&root, &rel_path) {
+                                    Some(p) => p,
+                                    None => return Err(format!("unsafe relative path: {rel_path}")),
+                                }
+                            };
+                            if let Some(parent) = dest.parent() {
+                                if let Err(e) = tokio::fs::create_dir_all(parent).await {
+                                    return Err(format!("create {}: {e}", parent.display()));
+                                }
+                            }
+                            let tmp = std::path::PathBuf::from(format!("{}.{}.part", dest.display(), std::process::id()));
+                            let file = match tokio::fs::File::create(&tmp).await {
+                                Ok(f) => f,
+                                Err(e) => return Err(format!("create {}: {e}", tmp.display())),
+                            };
+                            cur = Some(CurFile {
+                                rel: rel_path,
+                                dest,
+                                tmp,
+                                file,
+                                hasher: Sha256::new(),
+                                size: 0,
+                            });
+                        }
+                        let c = cur.as_mut().unwrap();
+                        c.hasher.update(&bytes);
+                        c.size += bytes.len() as u64;
+                        if let Err(e) = c.file.write_all(&bytes).await {
                             return Err(format!("write: {e}"));
                         }
                     }
                     Message::FileDone { sha256, size: s, .. } => {
-                        if let Err(e) = file.flush().await {
+                        let mut c = match cur.take() {
+                            Some(c) => c,
+                            None => return Err("FileDone without Chunk".to_string()),
+                        };
+                        if let Err(e) = c.file.flush().await {
                             return Err(format!("flush: {e}"));
                         }
-                        drop(file);
-                        let actual = hex::encode(hasher.finalize());
+                        drop(c.file);
+                        let actual = hex::encode(c.hasher.finalize());
                         if actual != sha256 {
-                            let _ = tokio::fs::remove_file(&tmp).await;
+                            let _ = tokio::fs::remove_file(&c.tmp).await;
                             return Err(format!(
-                                "checksum mismatch: expected {sha256}, got {actual}"
+                                "checksum mismatch for {}: expected {sha256}, got {actual}",
+                                c.rel
                             ));
                         }
-                        if size != s {
-                            let _ = tokio::fs::remove_file(&tmp).await;
-                            return Err(format!("size mismatch: expected {s}, got {size}"));
+                        if c.size != s {
+                            let _ = tokio::fs::remove_file(&c.tmp).await;
+                            return Err(format!(
+                                "size mismatch for {}: expected {s}, got {}", c.rel, c.size
+                            ));
                         }
-                        if let Err(e) = tokio::fs::rename(&tmp, &dest).await {
+                        if let Err(e) = tokio::fs::rename(&c.tmp, &c.dest).await {
                             return Err(format!("rename: {e}"));
                         }
-                        return Ok((size, sha256));
+                        file_count += 1;
+                        total_size += c.size;
+                        if !is_dir {
+                            return Ok((c.size, sha256, String::new()));
+                        }
+                    }
+                    Message::DirDone { file_count: n, total_size: t, .. } => {
+                        return Ok((t, String::new(), format!(
+                            "directory saved to {} ({} files, {} bytes; server reported {} files, {} bytes)",
+                            root.display(), file_count, total_size, n, t
+                        )));
                     }
                     Message::Error { message, .. } => {
-                        let _ = tokio::fs::remove_file(&tmp).await;
+                        if let Some(c) = cur.take() {
+                            let _ = tokio::fs::remove_file(&c.tmp).await;
+                        }
                         return Err(message);
                     }
                     _ => {}
                 }
             }
-            let _ = tokio::fs::remove_file(&tmp).await;
+            if let Some(c) = cur.take() {
+                let _ = tokio::fs::remove_file(&c.tmp).await;
+            }
             Err("connection closed before completion".to_string())
         }).await;
 
         self.pending.lock().await.remove(&task_id);
         match result {
-            Ok(Ok((size, sha))) => println!("[task {task_id}] saved {} ({} bytes) sha256={}", dest.display(), size, sha),
-            Ok(Err(e)) => eprintln!("[task {task_id}] failed: {e}"),
-            Err(_) => {
-                let _ = tokio::fs::remove_file(&tmp).await;
-                eprintln!("[task {task_id}] timed out");
+            Ok(Ok((size, sha, summary))) => {
+                if summary.is_empty() {
+                    println!("[task {task_id}] saved {} ({} bytes) sha256={}", root.display(), size, sha);
+                } else {
+                    println!("[task {task_id}] {summary}");
+                }
             }
+            Ok(Err(e)) => eprintln!("[task {task_id}] failed: {e}"),
+            Err(_) => eprintln!("[task {task_id}] timed out"),
         }
     }
+}
+
+/// Join a client-supplied relative path onto `root`, rejecting absolute paths
+/// and any `..` components so a malicious client cannot escape the download dir.
+fn safe_join(root: &std::path::Path, rel: &str) -> Option<std::path::PathBuf> {
+    if rel.is_empty() {
+        return None;
+    }
+    let rel = std::path::Path::new(rel);
+    if rel.is_absolute() {
+        return None;
+    }
+    for part in rel.components() {
+        if matches!(part, std::path::Component::ParentDir) {
+            return None;
+        }
+    }
+    Some(root.join(rel))
 }
 
 fn print_help() {

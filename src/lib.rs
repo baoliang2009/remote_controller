@@ -27,14 +27,27 @@ pub enum Message {
     },
     Chunk {
         task_id: u64,
-        /// 1-based chunk index.
+        /// 1-based chunk index (resets for each file in a directory transfer).
         index: u64,
         data: String,
+        /// Relative path of the file this chunk belongs to. Empty for a
+        /// single-file transfer.
+        rel_path: String,
     },
     FileDone {
         task_id: u64,
         sha256: String,
         size: u64,
+        /// Relative path of the completed file. Empty for single-file transfer.
+        rel_path: String,
+    },
+    /// Sent at the start of a directory transfer, before any Chunk.
+    DirStarted { task_id: u64 },
+    /// Sent after all files in a directory transfer have been streamed.
+    DirDone {
+        task_id: u64,
+        file_count: u64,
+        total_size: u64,
     },
     Error {
         task_id: u64,

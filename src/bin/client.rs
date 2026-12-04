@@ -95,7 +95,7 @@ async fn connect_once(cfg: &Config) -> Result<(), String> {
                     }
                     Message::GetFile { task_id, path } => {
                         let tx = tx.clone();
-                        tokio::spawn(send_file(task_id, path, tx));
+                        tokio::spawn(send_path(task_id, path, tx));
                     }
                     Message::SessionOpen { session_id } => {
                         let (input_tx, input_rx) = mpsc::channel::<String>(64);
@@ -331,19 +331,92 @@ async fn run_session(
     let _ = tx.send(Message::SessionClosed { session_id }).await;
 }
 
-async fn send_file(task_id: u64, path: String, tx: mpsc::Sender<Message>) {
-    let path = PathBuf::from(&path);
-    let file = match tokio::fs::File::open(&path).await {
-        Ok(f) => f,
-        Err(e) => {
-            let _ = tx.send(Message::Error {
-                task_id,
-                message: format!("open {}: {e}", path.display()),
-            }).await;
-            return;
-        }
+/// Stream a single file's contents as Chunk frames plus a FileDone frame.
+/// `rel_path` is attached to every frame so the server can rebuild directories.
+async fn send_one_file(
+    task_id: u64,
+    file: tokio::fs::File,
+    rel_path: &str,
+    tx: &mpsc::Sender<Message>,
+) -> Result<(u64, String), String> {
+    let chunk_size = if MAX_FRAME_SIZE > 4096 {
+        (MAX_FRAME_SIZE / 4) * 3
+    } else {
+        chunk_size_fallback()
     };
-    let meta = match file.metadata().await {
+
+    let mut reader = file;
+    let mut buf = vec![0u8; chunk_size];
+    let mut hasher = Sha256::new();
+    let mut index = 0u64;
+    let mut size = 0u64;
+
+    loop {
+        let n = match reader.read(&mut buf).await {
+            Ok(n) => n,
+            Err(e) => return Err(format!("read {rel_path}: {e}")),
+        };
+        if n == 0 {
+            break;
+        }
+        index += 1;
+        size += n as u64;
+        hasher.update(&buf[..n]);
+        let data = BASE64.encode(&buf[..n]);
+        if tx.send(Message::Chunk {
+            task_id,
+            index,
+            data,
+            rel_path: rel_path.to_string(),
+        }).await.is_err() {
+            return Err("connection closed".to_string());
+        }
+    }
+
+    let digest = hex::encode(hasher.finalize());
+    if tx.send(Message::FileDone {
+        task_id,
+        sha256: digest.clone(),
+        size,
+        rel_path: rel_path.to_string(),
+    }).await.is_err() {
+        return Err("connection closed".to_string());
+    }
+    Ok((size, digest))
+}
+
+/// Recursively enqueue all regular files under `dir`, skipping symlinks.
+async fn collect_files(
+    dir: &std::path::Path,
+    base: &std::path::Path,
+    out: &mut Vec<(std::path::PathBuf, String)>,
+) -> std::io::Result<()> {
+    let mut entries = tokio::fs::read_dir(dir).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        let meta = match tokio::fs::symlink_metadata(&path).await {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            continue; // skip symlinks: avoid loops and escapes
+        }
+        if meta.is_dir() {
+            Box::pin(collect_files(&path, base, out)).await?;
+        } else if meta.is_file() {
+            let rel = path.strip_prefix(base)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((path, rel));
+        }
+    }
+    Ok(())
+}
+
+async fn send_path(task_id: u64, path: String, tx: mpsc::Sender<Message>) {
+    let path = PathBuf::from(&path);
+    let meta = match tokio::fs::symlink_metadata(&path).await {
         Ok(m) => m,
         Err(e) => {
             let _ = tx.send(Message::Error {
@@ -353,44 +426,76 @@ async fn send_file(task_id: u64, path: String, tx: mpsc::Sender<Message>) {
             return;
         }
     };
-    let size = meta.len();
 
-    // Leave headroom for JSON escaping / base64 of the chunk.
-    let chunk_size = if MAX_FRAME_SIZE > 4096 {
-        (MAX_FRAME_SIZE / 4) * 3
-    } else {
-       chunk_size_fallback()
-    };
-
-    let mut reader = file;
-    let mut buf = vec![0u8; chunk_size];
-    let mut hasher = Sha256::new();
-    let mut index = 0u64;
-
-    loop {
-        let n = match reader.read(&mut buf).await {
-            Ok(n) => n,
+    // Single file (also matches the legacy single-file behaviour).
+    if meta.is_file() {
+        let file = match tokio::fs::File::open(&path).await {
+            Ok(f) => f,
             Err(e) => {
                 let _ = tx.send(Message::Error {
                     task_id,
-                    message: format!("read {}: {e}", path.display()),
+                    message: format!("open {}: {e}", path.display()),
                 }).await;
                 return;
             }
         };
-        if n == 0 {
-            break;
+        if let Err(e) = send_one_file(task_id, file, "", &tx).await {
+            let _ = tx.send(Message::Error { task_id, message: e }).await;
         }
-        index += 1;
-        hasher.update(&buf[..n]);
-        let data = BASE64.encode(&buf[..n]);
-        if tx.send(Message::Chunk { task_id, index, data }).await.is_err() {
-            return;
+        return;
+    }
+
+    if !meta.is_dir() {
+        let _ = tx.send(Message::Error {
+            task_id,
+            message: format!("{} is not a regular file or directory", path.display()),
+        }).await;
+        return;
+    }
+
+    // Directory: enumerate files (skipping symlinks), then stream each one.
+    let mut files = Vec::new();
+    if let Err(e) = collect_files(&path, &path, &mut files).await {
+        let _ = tx.send(Message::Error {
+            task_id,
+            message: format!("scan {}: {e}", path.display()),
+        }).await;
+        return;
+    }
+    if tx.send(Message::DirStarted { task_id }).await.is_err() {
+        return;
+    }
+
+    let mut file_count = 0u64;
+    let mut total_size = 0u64;
+    for (full, rel) in files {
+        let file = match tokio::fs::File::open(&full).await {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = tx.send(Message::Error {
+                    task_id,
+                    message: format!("open {}: {e}", full.display()),
+                }).await;
+                return;
+            }
+        };
+        match send_one_file(task_id, file, &rel, &tx).await {
+            Ok((size, _)) => {
+                file_count += 1;
+                total_size += size;
+            }
+            Err(e) => {
+                let _ = tx.send(Message::Error { task_id, message: e }).await;
+                return;
+            }
         }
     }
 
-    let digest = hex::encode(hasher.finalize());
-    let _ = tx.send(Message::FileDone { task_id, sha256: digest, size }).await;
+    let _ = tx.send(Message::DirDone {
+        task_id,
+        file_count,
+        total_size,
+    }).await;
 }
 
 fn chunk_size_fallback() -> usize {
