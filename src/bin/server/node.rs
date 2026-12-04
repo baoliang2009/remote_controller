@@ -167,6 +167,31 @@ async fn dispatch(
                 let _ = tx.send(Message::Error { task_id, message }).await;
             }
         }
+        Message::ExecDone { task_id, exit_code, duration_ms } => {
+            if let Some(tx) = pending.lock().await.get(&task_id) {
+                let _ = tx.send(Message::ExecDone { task_id, exit_code, duration_ms }).await;
+            }
+        }
+        Message::SessionOpened { session_id } => {
+            if let Some(tx) = pending.lock().await.get(&session_id) {
+                let _ = tx.send(Message::SessionOpened { session_id }).await;
+            }
+        }
+        Message::SessionOutput { session_id, chunk, eof } => {
+            if let Some(tx) = pending.lock().await.get(&session_id) {
+                let _ = tx.send(Message::SessionOutput { session_id, chunk, eof }).await;
+            }
+        }
+        Message::SessionInfo { session_id, exit_code, duration_ms } => {
+            if let Some(tx) = pending.lock().await.get(&session_id) {
+                let _ = tx.send(Message::SessionInfo { session_id, exit_code, duration_ms }).await;
+            }
+        }
+        Message::SessionClosed { session_id } => {
+            if let Some(tx) = pending.lock().await.get(&session_id) {
+                let _ = tx.send(Message::SessionClosed { session_id }).await;
+            }
+        }
         _ => {}
     }
 }
