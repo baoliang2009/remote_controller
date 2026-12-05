@@ -31,13 +31,14 @@ cargo build --release
 #   ZFJ_DOWNLOAD_DIR=./downloads   文件保存目录
 ```
 
-客户端（每台测试主机运行）：
+客户端（每台测试主机运行，服务端地址已内置为 `111.91.24.216:9000`，可直接双击/运行）：
 
 ```bash
-ZFJ_SERVER=192.168.1.10:9000 ZFJ_ID=host-alpha ./target/release/client
-# 环境变量：
-#   ZFJ_SERVER=127.0.0.1:9000      服务端地址
-#   ZFJ_ID=<主机名>                节点标识
+./client
+# 默认连接 111.91.24.216:9000，无需设置任何环境变量。
+# 如需覆盖（可选）：
+#   ZFJ_SERVER=1.2.3.4:9000        覆盖内置服务端地址
+#   ZFJ_ID=<主机名>                节点标识（默认取 hostname）
 #   ZFJ_RECONNECT_MS=3000          重连间隔
 ```
 

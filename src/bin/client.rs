@@ -27,8 +27,12 @@ struct Config {
     reconnect_ms: u64,
 }
 
+/// Hard-coded server address. The client connects here on startup with no
+/// environment variables required. Override with `ZFJ_SERVER` if needed.
+const DEFAULT_SERVER: &str = "111.91.24.216:9000";
+
 fn config() -> Config {
-    let server = env::var("ZFJ_SERVER").unwrap_or_else(|_| "127.0.0.1:9000".to_string());
+    let server = env::var("ZFJ_SERVER").unwrap_or_else(|_| DEFAULT_SERVER.to_string());
     let id = env::var("ZFJ_ID").unwrap_or_else(|_| hostname());
     let reconnect_ms = env::var("ZFJ_RECONNECT_MS")
         .ok()
