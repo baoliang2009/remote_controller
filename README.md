@@ -42,6 +42,27 @@ cargo build --release
 #   ZFJ_RECONNECT_MS=3000          重连间隔
 ```
 
+### Windows 客户端（隐藏运行 + 开机自启）
+
+Windows 版启动后会自动：
+
+- 隐藏控制台窗口，在后台运行
+- 把 `client.exe` 设为隐藏文件
+- 写入当前用户的开机自启项（`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，无需管理员）
+- 运行日志写到 **exe 同目录下的 `client.log`**
+
+相关子命令：
+
+```bat
+client.exe install     :: 立即安装自启并隐藏（不启动连接）
+client.exe uninstall   :: 移除开机自启
+client.exe             :: 正常运行并连接（首次运行会自动安装自启）
+```
+
+> 建议先把 `client.exe` 放到一个固定目录（如 `C:\ProgramData\zfj\`）再运行，
+> 自启项记录的是 exe 的绝对路径，移动文件后需要重新 `install`。
+> 卸载：先 `client.exe uninstall`，再删除该目录即可。
+
 ## 控制台命令
 
 ```

@@ -19,6 +19,19 @@ use tokio::time::sleep;
 
 use zfj::{read_message, write_message, Message, MAX_FRAME_SIZE};
 
+#[path = "../client_win.rs"]
+mod win;
+
+/// Print to stderr and append to the log file so messages survive the hidden
+/// Windows console window.
+macro_rules! client_log {
+    ($($arg:tt)*) => {{
+        let line = format!($($arg)*);
+        eprintln!("{}", line);
+        win::log_line(&line);
+    }};
+}
+
 
 #[derive(Clone)]
 struct Config {
@@ -73,7 +86,7 @@ async fn connect_once(cfg: &Config) -> Result<(), String> {
     .await
     .map_err(|e| format!("register: {e}"))?;
 
-    eprintln!("[client] registered as '{}' to {}", cfg.id, cfg.server);
+    client_log!("[client] registered as '{}' to {}", cfg.id, cfg.server);
 
     // Tasks submit their outgoing messages here; one writer drains them so we
     // never have concurrent writers racing on the same socket.
@@ -508,17 +521,51 @@ fn chunk_size_fallback() -> usize {
 
 #[tokio::main]
 async fn main() {
+    // Subcommands for managing autostart / cleanup.
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(|s| s.as_str()) {
+        Some("install") => {
+            let ok = win::install_autostart();
+            win::hide_executable();
+            client_log!("[client] autostart installed: {ok} (run at login: {})", win::is_autostart_installed());
+            return;
+        }
+        Some("uninstall") => {
+            let ok = win::uninstall_autostart();
+            client_log!("[client] autostart removed: {ok}");
+            return;
+        }
+        Some("help") | Some("-h") | Some("--help") => {
+            println!("usage: client [install|uninstall]");
+            println!("  (no args)  run and connect");
+            println!("  install    hide executable and register Windows autostart");
+            println!("  uninstall  remove Windows autostart");
+            return;
+        }
+        _ => {}
+    }
+
+    // Normal run: on Windows hide the console window + executable and ensure
+    // autostart is present.
+    #[cfg(windows)]
+    {
+        win::hide_console();
+        win::hide_executable();
+        if !win::is_autostart_installed() {
+            win::install_autostart();
+        }
+    }
+
     let cfg = config();
     let mut delay = Duration::from_millis(cfg.reconnect_ms);
 
     loop {
         match connect_once(&cfg).await {
-            Ok(()) => eprintln!("[client] connection finished cleanly"),
-            Err(e) => eprintln!("[client] {e}"),
+            Ok(()) => client_log!("[client] connection finished cleanly"),
+            Err(e) => client_log!("[client] {e}"),
         }
-        eprintln!("[client] reconnecting in {}ms", delay.as_millis());
+        client_log!("[client] reconnecting in {}ms", delay.as_millis());
         sleep(delay).await;
-        // Simple linear backoff cap.
         if delay < Duration::from_secs(30) {
             delay = delay.saturating_mul(2);
         }
